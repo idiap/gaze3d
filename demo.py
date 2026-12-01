@@ -7,6 +7,7 @@
 import argparse
 import os
 import shlex
+import shutil
 import subprocess as sp
 import warnings
 from functools import partial
@@ -16,12 +17,11 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from boxmot import OCSORT
 from matplotlib import colormaps
-from PIL import Image
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from head_tracking import TRACK_COLUMNS, HeadTracker, postprocess_tracks
 from src.models.gat_model import GaT, HeadDict, MLPHead, Swin3D
 from utils_demo import DemoImageData, DemoVideoData, identify_modality
 
@@ -61,6 +61,27 @@ parser.add_argument(
     "--num-workers", type=int, default=4, help="Number of worker for multiprocessing dataloader."
 )
 
+# Head detection & tracking (OmniHead: YOLO11 + BoT-SORT)
+parser.add_argument("--det-conf", type=float, default=0.3, help="Head detection confidence threshold.")
+parser.add_argument("--det-iou", type=float, default=0.5, help="Head detection NMS IoU threshold.")
+parser.add_argument(
+    "--no-interpolate",
+    action="store_true",
+    help="Do not interpolate missing frames inside head tracks.",
+)
+parser.add_argument(
+    "--no-smooth", action="store_true", help="Do not smooth the head bounding boxes over time."
+)
+parser.add_argument(
+    "--smooth-window", type=int, default=5, help="Window size (frames) of the bbox smoothing."
+)
+parser.add_argument(
+    "--min-head-size",
+    type=float,
+    default=0,
+    help="Drop tracks whose mean head width (px) is below this value (0 = keep all).",
+)
+
 args = parser.parse_args()
 
 
@@ -88,38 +109,7 @@ COLORS = [
     (128, 0, 128),
     (0, 128, 128),
 ]
-DET_THR = 0.4  # head detection threshold
-
 # ========================= UTILITY FUNCTIONS =========================== #
-
-
-def load_tracker():
-    tracker = OCSORT()
-    return tracker
-
-
-def load_head_detection_model(device):
-    # Load and return the pre-trained head detection model
-    ckpt_path = "./weights/crowdhuman_yolov5m.pt"
-    model = torch.hub.load("ultralytics/yolov5", "custom", path=ckpt_path, verbose=False)
-    model.conf = 0.25  # NMS confidence threshold
-    model.iou = 0.45  # NMS IoU threshold
-    model.classes = [1]  # filter by class, i.e. = [1] for heads
-    model.amp = False  # Automatic Mixed Precision (AMP) inference
-    model = model.to(device)
-    model.eval()
-    return model
-
-
-def detect_heads(image, model):
-    """
-    Detect heads in the image using the provided model.
-    Returns a numpy array containing the detected head bboxes and their confidence scores.
-    """
-    detections = (
-        model(image, size=640).pred[0].cpu().numpy()[:, :-1]
-    )  # filter out the class column
-    return detections
 
 
 def load_gaze_model(ckpt_path, device):
@@ -279,6 +269,12 @@ class Gaze3DDemo:
         device (str): Device to use for inference. (options: "cpu", "cuda")
         batch_size (int): Batch size that can fit in RAM or GPU. (consider increasing for faster inference on video)
         num_workers (int): Number of worker for multiprocessing dataloader. (consider increasing for faster inference on video)
+        det_conf (float): Head detection confidence threshold.
+        det_iou (float): Head detection NMS IoU threshold.
+        interpolate (bool): Interpolate missing frames inside head tracks (video only).
+        smooth (bool): Smooth head bboxes over time with a moving average (video only).
+        smooth_window (int): Window size of the smoothing.
+        min_head_size (float): Drop tracks whose mean head width (px) is below this value (0 = keep all).
 
     Example:
         demo = Gaze3DDemo(
@@ -310,6 +306,12 @@ class Gaze3DDemo:
         device: str = "cpu",
         batch_size: int = 16,
         num_workers: int = 1,
+        det_conf: float = 0.3,
+        det_iou: float = 0.5,
+        interpolate: bool = True,
+        smooth: bool = True,
+        smooth_window: int = 5,
+        min_head_size: float = 0,
     ):
         # Initialize arguments
         self.input_filename = input_filename
@@ -320,14 +322,17 @@ class Gaze3DDemo:
         self.device = device
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.interpolate = interpolate
+        self.smooth = smooth
+        self.smooth_window = smooth_window
+        self.min_head_size = min_head_size
 
         # setup path
         self.setup()
 
         # Initialize models
         self.model = load_gaze_model(self.ckpt_path, self.device)
-        self.head_detector = load_head_detection_model(self.device)
-        self.tracker = load_tracker()
+        self.head_tracker = HeadTracker(device=self.device, conf_thr=det_conf, iou=det_iou)
 
         # Initialize data structures
         self.detected_heads = []
@@ -355,40 +360,34 @@ class Gaze3DDemo:
     def __save_detected_heads(
         self,
     ):
-        df = pd.DataFrame(
-            self.detected_heads, columns=["xmin", "ymin", "xmax", "ymax", "pid", "frame_id"]
-        )
+        df = pd.DataFrame(self.detected_heads, columns=TRACK_COLUMNS)
+        df["pid"] = df["pid"].astype(int)
+        df["frame_id"] = df["frame_id"].astype(int)
+        if self.input_modality == "video":
+            df = postprocess_tracks(
+                df,
+                interpolate=self.interpolate,
+                smooth=self.smooth,
+                smooth_window_size=self.smooth_window,
+                min_head_size=self.min_head_size,
+            )
+        elif self.min_head_size > 0:
+            df = df[(df["xmax"] - df["xmin"]) >= self.min_head_size]
+        if len(df) == 0:
+            raise RuntimeError(f"No head detected in {self.input_filename}.")
         df.to_csv(self.detected_head_file, index=False)
 
-    def __detect_and_track_heads(self, image, frame_id):
-        # 1. Convert image
-        image_np = np.array(image)
-        raw_detections = detect_heads(image_np, self.head_detector)
-        detections = []
-        for k, raw_detection in enumerate(raw_detections):
-            bbox, conf = raw_detection[:4], raw_detection[4]
-            if conf > DET_THR:
-                cls_ = np.array([0.0])
-                detection = np.concatenate([bbox, conf[None], cls_])
-                detections.append(detection)
-        detections = np.stack(detections)
-
-        # 2. Detect & track head bboxes
-        tracks = self.tracker.update(detections, image_np)
-        if len(tracks) == 0:
-            pass
-        # pids = (tracks[:, 4] - 1).astype(int)
-        # head_bboxes = torch.from_numpy(tracks[:, :4]).float()
-        # add the frame_id to the tracks
-        tracks = tracks[:, :5]
-        tracks = np.hstack([tracks, np.ones((len(tracks), 1)) * frame_id])
-        self.detected_heads.extend(tracks.tolist())
+    def __add_detections(self, heads, frame_id):
+        # heads: (N, 6) [xmin, ymin, xmax, ymax, pid, conf]
+        for xmin, ymin, xmax, ymax, pid, conf in heads.tolist():
+            self.detected_heads.append([xmin, ymin, xmax, ymax, int(pid), frame_id, conf])
 
     def __process_video(
         self,
     ):
         # Read Video Clip
-        cap = cv2.VideoCapture(self.self.input_filename)
+        self.head_tracker.reset()
+        cap = cv2.VideoCapture(self.input_filename)
         ret, frame = cap.read()
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
@@ -398,10 +397,8 @@ class Gaze3DDemo:
             while ret:
                 frame_nb += 1
 
-                # =============== Predict =============== #
-                frame_np = frame[..., ::-1]  # BGR >> RGB
-                frame = Image.fromarray(frame_np)
-                self.__detect_and_track_heads(frame, frame_nb)
+                # =============== Detect & Track =============== #
+                self.__add_detections(self.head_tracker.track(frame), frame_nb)
 
                 # =============== Read Next Frame =============== #
                 ret, frame = cap.read()
@@ -417,8 +414,8 @@ class Gaze3DDemo:
     def __process_image(
         self,
     ):
-        image = Image.open(self.input_filename)
-        self.__detect_and_track_heads(image, 1)
+        image = cv2.imread(self.input_filename)  # BGR
+        self.__add_detections(self.head_tracker.detect(image), 1)
         self.__save_detected_heads()
 
     def __draw_prediction_video(
@@ -438,7 +435,12 @@ class Gaze3DDemo:
         fps = int(round(cap.get(cv2.CAP_PROP_FPS)))
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-        # Initialize ffmpeg writer
+        # Initialize ffmpeg writer (ffmpeg is not part of the conda env, it must be on the PATH)
+        if shutil.which("ffmpeg") is None:
+            raise RuntimeError(
+                "ffmpeg not found on PATH, it is needed to write the output video. "
+                "Install it (e.g. `apt install ffmpeg`, or `module load ffmpeg` on a cluster)."
+            )
         command = f"ffmpeg -loglevel error -y -s {img_w}x{img_h} -pixel_format rgb24 -f rawvideo -r {fps} -i pipe: -vcodec libx264 -pix_fmt yuv420p -crf 24 {self.output_file}"
         command = shlex.split(command)
         process = sp.Popen(command, stdin=sp.PIPE)
@@ -602,5 +604,11 @@ if __name__ == "__main__":
         device=args.device,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
+        det_conf=args.det_conf,
+        det_iou=args.det_iou,
+        interpolate=not args.no_interpolate,
+        smooth=not args.no_smooth,
+        smooth_window=args.smooth_window,
+        min_head_size=args.min_head_size,
     )
     demo.run()
